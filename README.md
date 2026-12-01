@@ -1,4 +1,4 @@
-# DigDeep — 2026.10.17-r5
+# DigDeep — 2026.12.01-r6.6
 
 English | [Русский](README.ru.md)
 
@@ -8,7 +8,7 @@ DigDeep is a skill for AI assistants that helps find how others solved a compara
 
 It is a set of instructions plus an optional helper script. The assistant searches with the tools of its own host: web search, browser, connected apps and accessible public sources.
 
-Version r5 was tested in Claude Code (Opus 5.5), Codex (Sol), Gemini (Argon 4.6) and Devin (SWE). These were tests on specific tasks, not a guarantee of behavior in every host.
+Version r6.6 was tested in Claude Code (Opus 5.5) and Codex (gpt-6.2-sol); the earlier r5 was also tested in Gemini (Argon 4.6) and Devin (SWE). These were tests on specific tasks, not a guarantee of behavior in every host.
 
 ## How it works
 
@@ -18,7 +18,7 @@ Version r5 was tested in Claude Code (Opus 5.5), Codex (Sol), Gemini (Argon 4.6)
 4. Checks whether the findings are current and under which conditions they apply to your case.
 5. Returns a conclusion with links, the uncertainties that matter and a next action or test.
 
-If one tool cannot read a source, the assistant tries another permitted route. Research ends when the agreed task is done or further progress needs a practical test, access or a decision from the user. Complete coverage of the internet is not promised.
+If one tool cannot read a source, the assistant tries another permitted route. For questions about practical experience it searches each relevant community (discussions, project trackers, talks) before judging whether that community matters. When a needed source stays unavailable, it reports the routes it tried and what each returned. If only your own sign-in can open it, it asks you directly: you sign in yourself to a browser or app the host can read, or paste the text; reading is read-only at a human pace. Logins, human checks and blocks are never bypassed. Research ends when the agreed task is done or further progress needs a practical test, access or a decision from the user. Complete coverage of the internet is not promised.
 
 Before a new research task the skill notes that it will use the reasoning effort currently selected in the host and waits for a reply such as "continue". Higher settings can increase token use. The skill does not change the setting itself. Additional research agents run only when the user asks for them.
 
@@ -38,10 +38,10 @@ Before a new research task the skill notes that it will use the reasoning effort
 
 You need a host that supports skills and has tools for reading sources. No particular search service is required.
 
-1. Download `digdeep-2026.10.17-r5.zip` from this repository's **Releases** page and unpack it, or take the `digdeep` folder from the repository itself.
+1. Download `digdeep-2026.12.01-r6.6.zip` from this repository's **Releases** page and unpack it, or take the `digdeep` folder from the repository itself.
 2. When updating, keep the previous `digdeep` folder so you can roll back.
 3. Copy the **whole `digdeep` folder** to the chosen location; there must be no extra `digdeep/digdeep` level. To upload through the Claude interface, use the ZIP as is (see below). The README, TODO and `tests` folder are not part of the installed skill.
-4. Open a new session and check that the assistant sees the skill and reads version `2026.10.17-r5` from `SKILL.md`.
+4. Open a new session and check that the assistant sees the skill and reads version `2026.12.01-r6.6-codex` from `SKILL.md` (the suffix marks the exact build verified in Codex and Claude Code).
 
 ### Codex, Antigravity App/IDE and Claude Code
 
@@ -57,7 +57,7 @@ For the Antigravity CLI the user-level path is `~/.gemini/antigravity-cli/skills
 
 ### Claude on the web or Desktop
 
-Under **Customize → Skills** choose **+ → Create skill → Upload a skill**, upload `digdeep-2026.10.17-r5.zip` as is and enable the skill. Skills require **Code execution and file creation** to be enabled; managed accounts follow their organization's settings.
+Under **Customize → Skills** choose **+ → Create skill → Upload a skill**, upload `digdeep-2026.12.01-r6.6.zip` as is and enable the skill. Skills require **Code execution and file creation** to be enabled; managed accounts follow their organization's settings.
 
 The archive already contains a single `digdeep` folder with `SKILL.md` inside, so there is no need to repack it. Attaching the archive to a chat message does not install the skill. See [Use skills in Claude](https://support.claude.com/en/articles/12512180-use-skills-in-claude) and [How to create custom skills](https://support.claude.com/en/articles/12512198-how-to-create-custom-skills).
 
@@ -101,7 +101,7 @@ To check the installation without starting research:
 
 - Results depend on the model, the available tools and access rights. The skill does not guarantee finding an answer, complete coverage or freedom from errors.
 - Public APIs, feeds and pages change, rate-limit requests and may return only part of a discussion. Reddit and YouTube caption availability is checked for each item.
-- Reddit announced that it will retire RSS feeds on 13 November 2026. The script's `reddit-search` relies on RSS, and `reddit-thread` currently reads threads only through its RSS fallback, so both will probably stop working after that date. The assistant chooses other routes to Reddit on its own.
+- Since November 2026 Reddit serves no RSS feeds and blocks anonymous reading of threads, so the script's `reddit-search` and `reddit-thread` usually fail and point to other routes. Without your sign-in the assistant uses search-engine copies and archives: `reddit-archive-search`, `reddit-archive-thread` (Arctic Shift) and `wayback`. These are dated, possibly incomplete copies, labelled as such. For a fresh thread or missing replies it asks you to open the thread in your own signed-in browser.
 - In a restricted environment the networked script may need the host's normal access permission. One failed route does not prove a source is unreachable by every route.
 - Logins, paywalls, CAPTCHAs and host restrictions are never bypassed. When needed, the assistant asks you to perform a permitted step; it never needs your passwords or exported cookies.
 - Someone else's experience or a claimed capability is not a test on your data. Before significant spending or a workflow change, run a suitable practical test.

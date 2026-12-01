@@ -41,6 +41,8 @@ question rather than expanding into an unrelated alternatives catalog.
   Reddit requests rather than immediately switching endpoints. Returned comments
   may omit hidden branches or scores; a feed is explicitly partial coverage.
   Consult the dated access notes below: RSS and Old Reddit are fragile routes.
+  When they fail, the helper names the obstacle and the next routes; its
+  `reddit-archive-*` and `wayback` commands read dated copies, not Reddit itself.
 - **HN / hn.algolia.com:** Ask HN, Show HN and discussions of original work.
   Read the story text as well as comments. HN points do not establish correctness.
 - **Stack Exchange:** choose the relevant site, including ru.stackoverflow,
@@ -56,6 +58,9 @@ question rather than expanding into an unrelated alternatives catalog.
   preprint/peer review and author benchmark/independent reproduction.
 - **Habr / qna.habr.com:** technical write-ups and concrete failure reports.
   Read article comments and follow-up links; assess evidence individually.
+  `habr-thread` prints an article with its comment tree from the site's own
+  undocumented JSON (observed working 2026-11-14 and 2026-11-21; not a
+  guaranteed API).
 - **vc.ru / dev.to / engineering blogs:** useful for project accounts and
   architecture; separate advertising and tool lists from work actually done.
   Find exact articles through available web/Tavily/Exa search; do not assume a
@@ -200,6 +205,51 @@ when using a route in another project, especially after the dates below.
 
 ### Reddit changes and helper implications
 
+- **Checked 2026-11-21, without a login (observations of one day, not guarantees).**
+  Reddit itself returned nothing readable: search RSS 403 or 404, old.reddit thread
+  HTML and `.json` a "Welcome to Reddit" login page, thread `.rss` 404 (it still
+  served 383 entries on 2026-11-14), `www` `.json` 403, subreddit RSS 429. Routes
+  that still returned threads, in the order to try them:
+  1. **A search engine or page reader that indexes Reddit**, restricted to
+     reddit.com. From Claude Code, Tavily search with `include_domains` and raw
+     content returned a thread with its comments (collapsed replies not expanded,
+     crawl date unknown); Exa search returned no Reddit pages. From Codex, web
+     search and Parallel returned a one-day-old thread with part of its comments.
+  2. **The third-party Arctic Shift archive**: post search within a subreddit
+     (`reddit-archive-search`) and a post with its comment tree
+     (`reddit-archive-thread`). In a Codex check a comment was archived within a
+     day of posting. Bursts get HTTP 422 "Timeout. Maybe slow down a bit" with
+     `X-RateLimit-Reset`: the helper waits up to 60 s itself (a host may block the
+     caller's own sleep); otherwise wait that long, and narrow the dates instead of
+     repeating.
+  3. **A Wayback snapshot** (`wayback`): captured threads only, as of the capture.
+  4. **The user's own signed-in session**, asked as a direct question (SKILL.md).
+     Claude Code: the desktop app's built-in browser refuses reddit.com at
+     navigation; Claude in Chrome acts in the user's own Chrome, where the user
+     signs in (not tested on Reddit here). Codex: its built-in browser reached a
+     Reddit "Prove your humanity" page, which only the user may complete.
+
+  Do not use client spoofing or private-API forks, ways around a block, or
+  PullPush (it tells agents it does not provide free scraping resources); paid
+  Reddit data gateways only by the user's decision. Label each copy with its
+  source and capture date; an index or archive copy does not make the original
+  read.
+- **Checked 2026-11-22, without a login** (headless Claude Code runs on one
+  machine; observations of one day, not guarantees):
+  - old.reddit thread HTML: 403 (on 2026-11-21 it was 200 with a "Welcome to
+    Reddit" login page); old.reddit `.json` redirects to the login page.
+  - www thread HTML: 200, but a JavaScript bot check instead of the thread. www
+    `.json` and `api.reddit.com`: 403 "You've been blocked by network security".
+  - Official oEmbed (`https://www.reddit.com/oembed?url=<thread URL>`): title and
+    author only, no text.
+  - Official post embed
+    (`https://embed.reddit.com/r/<sub>/comments/<id>/<slug>/?embed=true`): once
+    returned the live post text and the comment count, but no comments; requests
+    to the embed hosts in two other runs that day got 403.
+  - Arctic Shift captured new r/LocalLLaMA posts 8–519 s after posting and their
+    comments within about 40–80 minutes, so even a fresh thread is usually
+    archived. When the user excludes copies, only the user's own access reads the
+    live thread: ask for it as SKILL.md describes.
 - Reddit announced RSS retirement on **2026-11-13**. For feeds outside communities
   the user moderates, the announcement offers no replacement. The helper's
   `reddit-search` relies on RSS, so treat it as a temporary discovery route and
@@ -225,7 +275,8 @@ when using a route in another project, especially after the dates below.
   fallback read both announcements. Search RSS worked intermittently and
   returned 429 under repetition. RSS retirement was announced for November 13;
   this dated observation does not guarantee later access. Other leads seen that day: the
-  Arctic Shift archive API (search timed out repeatedly) and third-party snapshot
+  Arctic Shift archive API (its search timed out repeatedly that day; it worked
+  on 2026-11-14 and 2026-11-21, see above) and third-party snapshot
   pages found by exact title; label such copies and their capture dates.
 
 These changes do not prove that all Reddit material is already unreadable by
@@ -242,12 +293,17 @@ Preserve argument quoting, especially paths with spaces and owner/repo#123.
 Content commands print UTF-8 and return non-zero on detected failure. A failed
 helper command may leave independently permitted browser/API/app/user-assisted
 routes available; follow
-the access-recovery procedure in SKILL.md. `health` reports each route separately
-and exits successfully when the diagnostic completes, even with unavailable routes.
+the access-recovery procedure in SKILL.md. Reddit and archive commands name the
+observed obstacle and the next routes when they fail. `health` reports each route
+separately and exits successfully when the diagnostic completes, even with
+unavailable routes.
 
 ~~~text
 reddit-search "<query>" [--sub NAME] [--limit N]
 reddit-thread "<permalink>" [--limit N] [--max-body-chars N]
+reddit-archive-search "<query>" --sub NAME [--after YYYY-MM-DD] [--before YYYY-MM-DD] [--limit N]
+reddit-archive-thread "<permalink or post-id>" [--limit N] [--max-body-chars N]
+wayback "<url>" [--limit N] [--max-body-chars N]
 hn-search "<query>" [--limit N]
 hn-thread <story-id> [--limit N] [--max-body-chars N]
 gh-search "<query>" [--limit N]
@@ -255,6 +311,7 @@ gh-thread "<issue-url or owner/repo#123>" [--limit N] [--pages N] [--max-body-ch
 gh-repos "<query>" [--limit N]
 hf-search "<query>" [--limit N]
 habr-search "<query>" [--order rating|relevance] [--limit N]
+habr-thread "<article-url or id>" [--limit N] [--max-body-chars N]
 so-search "<query>" [--site NAME] [--limit N]
 so-thread <question-id> [--site NAME] [--limit N] [--max-body-chars N]
 tg-channel <channel> [--q "<query>"] [--limit N]
@@ -292,13 +349,23 @@ reader keeps the accepted answer in its answer budget and retrieves up to 100
 recent comments across the question and selected answers, not every comment in
 a large discussion. Public endpoints have quotas and can change.
 
+`reddit-archive-search` needs `--sub` (the archive's keyword search works within a
+subreddit) and lists newest first; `--after`/`--before` narrow the window and cost
+the archive less. `reddit-archive-thread` prints the post and the archived comment
+tree (siblings by score, replies indented) with the capture date and the counts of
+collapsed or unshown replies. `wayback` reads the latest successful capture; for a
+Reddit thread it prefers old.reddit captures and parses their comments, other
+pages print as text. Both are copies as of their capture date. `habr-thread`
+prints the article and its comments in thread order.
+
 --timeout sets each helper request to 5-60 seconds (default 30); --retries sets
 1-3 total attempts, including the first (default 3). YouTube forwards these
 settings to yt-dlp (retries = attempts minus one); each of its two subprocess
 stages also has a total wall-clock budget of timeout times attempts. Thus
 --timeout 5 --retries 1 allows at most 5 seconds per YouTube stage. `health`
 needs no target, uses one attempt per route and a 12-second timeout by default.
-It tests reachability only: OK does not validate parsing or full source access.
+It tests reachability and the expected kind of content (a login page or an empty
+feed is reported unavailable): OK does not validate parsing or full source access.
 An unavailable helper route should trigger another applicable route, not gate
 all research on health. No diagnostic establishes source completeness.
 

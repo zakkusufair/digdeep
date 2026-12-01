@@ -1,9 +1,13 @@
 """Offline checks of scripts/sources.py (no network). Run: python tests/test_sources.py [path/to/sources.py]
 
 Covers comment-body clipping, GitHub comment selection, HTTP error classification,
-the HTTPS/same-origin redirect guard and --max-body-chars validation.
+the HTTPS/same-origin redirect guard, --max-body-chars validation and, from r6, obstacle classes with
+next routes on Reddit failures, health content checks, the Reddit archive, Wayback and habr-thread
+readers (on canned responses) and --after/--before validation.
 """
+import contextlib
 import email.message
+import json
 import importlib.util
 import io
 import pathlib
@@ -108,6 +112,177 @@ for val, ok in (("0", True), ("500", True), ("499", False), ("100001", False)):
     rejected = "--max-body-chars must be" in p.stderr
     check(f"args: --max-body-chars {val} {'accepted' if ok else 'rejected'}",
           passed if ok else rejected, p.stderr.strip()[-80:])
+
+# --after/--before: checked before --lang, so a --lang error proves the date passed
+for val, ok in (("2026-11-21", True), ("2026/11/21", False), ("21.11.2026", False)):
+    p = subprocess.run([sys.executable, "-I", str(path), "reddit-archive-search", "q", "--sub", "x", "--after", val,
+                        "--lang", "!"], capture_output=True, text=True, encoding="utf-8")
+    check(f"args: --after {val} {'accepted' if ok else 'rejected'}",
+          ("--lang must be" if ok else "--after and --before must be") in p.stderr, p.stderr.strip()[-80:])
+
+
+# r6: canned responses instead of the network
+def fake(pages):
+    """fetch() stand-in: the first key found in the URL gives its body, or raises it if it is an exception."""
+    def fetch(url, agent, timeout=None, retries=None):
+        for key, value in pages.items():
+            if key in url:
+                if isinstance(value, BaseException):
+                    raise value
+                return value
+        raise SystemExit(f"fetch failed after 1 attempt(s): {url} (HTTP 404)")
+    return fetch
+
+
+def run(fn, *args, pages=None):
+    """Run a command function on canned pages; return (stdout, failure text or '')."""
+    real, src.fetch = src.fetch, fake(pages or {})
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            fn(*args)
+        return out.getvalue(), ""
+    except SystemExit as e:
+        return out.getvalue(), str(e)
+    finally:
+        src.fetch = real
+
+
+def http_exit(code):
+    return SystemExit(f"fetch failed after 1 attempt(s): https://x/ (HTTP {code})")
+
+
+# site_obstacle: names the class of what the site answered
+check("obstacle: 403", "HTTP 403" in src.site_obstacle("fetch failed (HTTP 403)"))
+check("obstacle: 429 is a rate limit", "rate limit" in src.site_obstacle("(HTTP 429)"))
+check("obstacle: empty feed", "empty feed" in src.site_obstacle("Fallback .rss returned zero entries: x"))
+check("obstacle: timeout is network", "network" in src.site_obstacle("URLError: <urlopen error timed out>"))
+check("obstacle: unknown stays unknown", "unrecognized" in src.site_obstacle("odd failure"))
+check("obstacle: 429 inside an ID is not a rate limit",
+      "rate limit" not in src.site_obstacle("https://www.reddit.com/r/x/comments/1429ab/ (HTTP 404)"))
+
+# Reddit failures print the obstacle and the remaining routes instead of a bare error
+WELCOME = "<html><head><title>Welcome to Reddit</title></head><body>Log in</body></html>"
+T = "https://www.reddit.com/r/LocalLLaMA/comments/18ny05c/slug/"
+_, err = run(src.reddit_search, "voice clone", "LocalLLaMA", 5, pages={"search.rss": http_exit(403)})
+check("reddit-search: 403 lists next routes", all(s in err for s in (
+    "HTTP 403", "Next routes", "reddit-archive-search", "wayback", "signed-in browser")), err[-120:])
+_, err = run(src.reddit_thread, T, 5, pages={"old.reddit.com": WELCOME, ".rss": http_exit(404)})
+check("reddit-thread: login page + feed 404 named, routes listed", all(s in err for s in (
+    "login or access page", "HTTP 404", "Next routes")), err[-160:])
+_, err = run(src.reddit_thread, T, 5, pages={"old.reddit.com": http_exit(429)})
+check("reddit-thread: 429 keeps backoff advice and routes", "rate limit" in err and "Next routes" in err)
+_, err = run(src.reddit_thread, T, 5, pages={"old.reddit.com": WELCOME,
+                                              ".rss": '<feed xmlns="http://www.w3.org/2005/Atom"></feed>'})
+check("reddit-thread: empty feed is a failure with routes", "empty feed" in err and "Next routes" in err)
+
+# health: a login page or an empty feed is not OK
+src.resolve_ytdlp = lambda: None
+out, _ = run(src.health, 12, pages={
+    "old.reddit.com/r/modnews": WELCOME,
+    "search.rss": '<feed xmlns="http://www.w3.org/2005/Atom"></feed>',
+    "arctic-shift": '{"data": [{"id": "1wubgvt"}]}',
+    "hn.algolia.com": '{"hits": []}'})
+check("health: login page is UNAVAILABLE",
+      "Reddit thread HTML: UNAVAILABLE: reachable, but without the expected content (title: Welcome to Reddit)" in out)
+check("health: empty feed is UNAVAILABLE", "Reddit discovery RSS: UNAVAILABLE: reachable" in out)
+check("health: expected content is OK", "Reddit archive (Arctic Shift): OK" in out and "Hacker News API: OK" in out)
+check("health: failed Reddit routes print the next routes", "# Reddit: This closes only this route" in out)
+
+# Arctic Shift answers a throttle with 422 and a reset time; GitHub's 422 is not a throttle
+a = src.ARCTIC + "/posts/search?q=x"
+r = src.http_error_detail(herr(422, X_RateLimit_Reset="12"), a)
+check("http: archive 422 throttle waits the reset", r[1] == 12.0 and "archive throttle" in r[0], str(r))
+check("http: archive 422 reset up to 60 s is waited", src.http_error_detail(herr(422, X_RateLimit_Reset="53"), a)[1] == 53.0)
+check("http: archive 422 with a reset over 60 s stops", src.http_error_detail(herr(422, X_RateLimit_Reset="75"), a)[1] is None)
+check("hints: asking the user is an action with a deferred outcome",
+      "ask the user now, in a separate direct question" in src.REDDIT_NEXT and "deferred" in src.REDDIT_NEXT)
+r = src.http_error_detail(herr(422, X_RateLimit_Reset="12", X_RateLimit_Remaining="59"), u)
+check("http: GitHub 422 is not an archive throttle", r[1] is None and "throttle" not in r[0], str(r))
+
+# reddit_post_id
+check("id: permalink", src.reddit_post_id(T) == "18ny05c")
+check("id: fullname and case", src.reddit_post_id("t3_18NY05C") == "18ny05c")
+for bad in ("https://example.com/r/x/comments/18ny05c/", "ab"):
+    _, err = run(src.reddit_post_id, bad)
+    check(f"id: rejects {bad}", bool(err), err[:60])
+
+# reddit-archive-thread: dated copy label, siblings by score, replies indented, removed and collapsed handled
+POST = {"data": [{"id": "18ny05c", "title": "Q &amp; A", "selftext": "body", "num_comments": 4,
+                  "permalink": "/r/L/comments/18ny05c/s/", "retrieved_on": 1703194555,
+                  "_meta": {"retrieved_2nd_on": 1703324154}}]}
+
+
+def cmt(cid, score, body, replies=""):
+    return {"kind": "t1", "data": {"id": cid, "score": score, "author": "u" + cid, "body": body,
+                                   "created_utc": 1703195858, "permalink": f"/r/L/comments/18ny05c/s/{cid}/",
+                                   "replies": replies}}
+
+
+TREE = {"data": [cmt("low", 1, "first by time"),
+                 cmt("top", 9, "best &gt; rest", {"kind": "Listing", "data": {"children": [
+                     cmt("rep", 2, "a reply"), {"kind": "more", "data": {"children": ["m1", "m2"]}}]}}),
+                 cmt("gone", 5, "[removed]")]}
+out, err = run(src.reddit_archive_thread, "18ny05c", 10,
+               pages={"posts/ids": json.dumps(POST), "comments/tree": json.dumps(TREE)})
+check("archive-thread: labeled copy with capture date", "ARCHIVE COPY" in out and "captured 2023-12-23" in out, err)
+check("archive-thread: siblings by score, reply indented",
+      out.index("[9] utop") < out.index("  [2] urep") < out.index("[1] ulow"), out[-300:])
+check("archive-thread: entities unescaped, removed skipped", "Q & A" in out and "best > rest" in out
+      and "[removed]" not in out)
+check("archive-thread: collapsed replies counted as partial", "collapsed, not fetched: 2" in out and "PARTIAL" in out)
+_, err = run(src.reddit_archive_thread, "18ny05c", 10, pages={"posts/ids": '{"data": []}', "comments/tree": '{"data": []}'})
+check("archive-thread: missing post names other routes", "not in the archive" in err and "wayback" in err)
+
+# reddit-archive-search
+_, err = run(src.reddit_archive_search, "q", None, None, None, 5)
+check("archive-search: needs --sub", "needs --sub" in err)
+SEARCH = {"data": [{"title": "Voice &amp; style", "created_utc": 1730764800, "score": 7, "num_comments": 3,
+                    "permalink": "/r/L/comments/1gj14oa/s/"}]}
+out, _ = run(src.reddit_archive_search, "voice", "L", "2024-01-01", None, 5, pages={"posts/search": json.dumps(SEARCH)})
+check("archive-search: labeled copy with permalinks", "ARCHIVE COPY" in out and "Voice & style" in out
+      and "https://www.reddit.com/r/L/comments/1gj14oa/s/" in out, out[-200:])
+_, err = run(src.reddit_archive_search, "q", "L", None, None, 5, pages={"posts/search": SystemExit(
+    "fetch failed after 1 attempt(s): x (HTTP 422; archive throttle (X-RateLimit-Reset=53 s))")})
+check("archive-search: throttle is a rate limit with other routes", "rate limit" in err and "Other routes" in err)
+
+# wayback: latest thread-level capture (not a single-comment page); old.reddit markup parsed into comments
+CDX = json.dumps([["timestamp", "original"],
+                  ["20231231102619", "https://old.reddit.com/r/L/comments/18ny05c/slug/"],
+                  ["20240108161321", "https://old.reddit.com/r/L/comments/18ny05c/slug/?sort=new"],
+                  ["20250101000000", "https://old.reddit.com/r/L/comments/18ny05c/slug/kedtkmj/"]])
+OLD = ('<html><title>Thread : L</title><div class=" thing id-t3_18ny05c"><div class="md">post text</div></div>'
+       '<div class=" thing id-t1_abc" data-author="u1"><div class="md">archived reply</div></div></html>')
+out, err = run(src.wayback, T, 5, pages={"cdx/search": CDX, "id_/": OLD})
+check("wayback: latest thread capture chosen", "capture 2024-01-08" in out and "20250101" not in out, err or out[:200])
+check("wayback: old.reddit snapshot parsed", "archived reply" in out and "u1" in out)
+_, err = run(src.wayback, "https://example.com/a", 5, pages={"cdx/search": "[]"})
+check("wayback: no capture names other routes", "No successful Web Archive capture" in err and "Other routes" in err)
+_, err = run(src.wayback, "https://example.com/a", 5,
+             pages={"cdx/search": "<html><title>Temporarily Offline</title></html>"})
+check("wayback: outage page is not a lookup result", "Expected JSON" in err and "Temporarily Offline" in err, err[:160])
+
+# habr-thread: IDs from URLs; article, then comments in thread order with replies indented
+check("habr id: company article URL", src.habr_article_id("https://habr.com/ru/companies/mts_ai/articles/780404/") == "780404")
+check("habr id: old post URL and bare ID", src.habr_article_id("https://habr.com/ru/post/757086/") == "757086"
+      and src.habr_article_id("974582") == "974582")
+_, err = run(src.habr_article_id, "https://example.com/articles/1/")
+check("habr id: other host rejected", "expected a Habr article" in err)
+ART = {"titleHtml": "T &amp; T", "textHtml": "<p>article body</p>", "timePublished": "2023-12-13T13:10:02+00:00",
+       "author": {"alias": "a"}, "statistics": {"commentsCount": 3}}
+COM = {"threads": ["1", "3"], "comments": {
+    "1": {"id": "1", "level": 0, "score": 6, "message": "<p>root one</p>", "author": {"alias": "r1"},
+          "timePublished": "2023-12-13T13:30:05+00:00", "children": ["2"]},
+    "2": {"id": "2", "level": 1, "score": 1, "message": "<p>reply</p>", "author": {"alias": "r2"}, "children": []},
+    "3": {"id": "3", "level": 0, "score": 0, "message": "", "author": {"alias": "r3"}, "children": []}}}
+out, err = run(src.habr_thread, "780404", 1, pages={"/comments/": json.dumps(COM), "kek/v2": json.dumps(ART)})
+check("habr-thread: article and counts", "# T & T" in out and "article body" in out
+      and "reported=3, readable=2, shown=1" in out, err or out[:300])
+check("habr-thread: partial when limited", "PARTIAL" in out and "root one" in out and "reply" not in out.split("## comments")[1])
+out, _ = run(src.habr_thread, "780404", 5, pages={"/comments/": json.dumps(COM), "kek/v2": json.dumps(ART)})
+check("habr-thread: reply indented under its root", "\n  [1] r2" in out and out.index("root one") < out.index("reply"))
+_, err = run(src.habr_thread, "780404", 5, pages={"kek/v2": "<html><title>Habr</title></html>"})
+check("habr-thread: non-JSON answer is unread content", "Expected JSON" in err)
 
 print("FAILED:", fails if fails else "none")
 sys.exit(1 if fails else 0)

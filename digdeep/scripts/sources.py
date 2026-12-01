@@ -8,6 +8,9 @@ All commands print UTF-8 text to stdout and exit non-zero on failure.
 
     python sources.py reddit-search "<query>" [--sub NAME] [--limit N]
     python sources.py reddit-thread <permalink-url> [--limit N]
+    python sources.py reddit-archive-search "<query>" --sub NAME [--after DATE] [--before DATE] [--limit N]
+    python sources.py reddit-archive-thread <permalink-url | post-id> [--limit N]
+    python sources.py wayback <url> [--limit N]
     python sources.py hn-search "<query>" [--limit N]
     python sources.py hn-thread <story-id>
     python sources.py gh-search "<query>" [--limit N]
@@ -15,6 +18,7 @@ All commands print UTF-8 text to stdout and exit non-zero on failure.
     python sources.py gh-repos "<query>" [--limit N]
     python sources.py hf-search "<query>" [--limit N]
     python sources.py habr-search "<query>" [--order rating|relevance] [--limit N]
+    python sources.py habr-thread <article-url | article-id> [--limit N]
     python sources.py so-search "<query>" [--site ru.stackoverflow] [--limit N]
     python sources.py so-thread <question-id> [--site NAME] [--limit N]
     python sources.py tg-channel <channel> [--q "<query>"] [--limit N]
@@ -55,6 +59,23 @@ UA_FEED = "digdeep/1.0 (personal research)"
 UA_HTML = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
            "(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36")
 ATOM = {"a": "http://www.w3.org/2005/Atom"}
+ARCTIC = "https://arctic-shift.photon-reddit.com/api"
+REDDIT_HOSTS = {"reddit.com", "www.reddit.com", "new.reddit.com", "old.reddit.com"}
+# The last step is an action for the caller, not one more route to list in coverage.
+ASK_USER = ("if the original, or the rest of a partial copy, is still needed: ask the user now, in a separate "
+            "direct question rather than a note in coverage, whether they will open it in their own signed-in "
+            "browser for read-only reading, or paste or export it; if it can no longer change the decision, "
+            "record it as deferred with that reason")
+# Printed when a Reddit route fails: the failure closes that route, not the source.
+REDDIT_NEXT = (
+    "This closes only this route, not Reddit as a source. Next routes, in order:\n"
+    "  1. a search engine or page reader that indexes reddit.com, restricted to that domain "
+    "(an indexed copy: may lag and omit collapsed replies);\n"
+    "  2. the third-party archive: reddit-archive-search \"<query>\" --sub NAME --after YYYY-MM-DD, "
+    "then reddit-archive-thread <permalink or id> (a copy as of its capture date);\n"
+    "  3. a web archive snapshot: wayback \"<permalink>\" (captured threads only, as of the snapshot date);\n"
+    f"  4. {ASK_USER}.\n"
+    "Never solve a human check or work around a block.")
 DEFAULT_TIMEOUT = 30
 DEFAULT_RETRIES = 3
 DEFAULT_MAX_BODY_CHARS = 4000
@@ -93,6 +114,35 @@ def wall_error(url: str) -> SystemExit:
         "in their browser. Resume after confirmation. Do not bypass access controls.")
 
 
+OBSTACLES = (
+    ("http 429", "rate limit (HTTP 429): respect the server's backoff before another request to this site"),
+    ("x-ratelimit-reset", "rate limit: wait for the reset time before another request to this site"),
+    ("captcha", "human check (CAPTCHA/anti-bot page): only the user can complete it"),
+    ("http 401", "login required (HTTP 401)"),
+    ("http 403", "refused for this route (HTTP 403: block or login wall)"),
+    ("http 404", "not found or no longer served (HTTP 404)"),
+    ("zero entries", "empty feed"),
+    ("no recognizable thread content", "login or access page instead of the content"),
+    ("expected a feed", "login or access page instead of the feed"),
+    ("invalid feed", "login or access page instead of the feed"),
+)
+NETWORK = ("urlerror", "timeout", "timed out", "oserror", "winerror", "connection")
+
+
+def site_obstacle(detail: str) -> str:
+    """Name the observed obstacle classes in a failure message, so the next route can be chosen."""
+    low = detail.lower()
+    found = [label for mark, label in OBSTACLES if mark in low]
+    if any(mark in low for mark in NETWORK):
+        found.append("network failure or timeout: may be transient; retry later or with --timeout/--retries")
+    return "Observed obstacle: " + ("; ".join(dict.fromkeys(found)) or "unrecognized failure, inspect it") + "."
+
+
+def reddit_failure(detail: str) -> SystemExit:
+    """A failed Reddit route, with its obstacle class and the remaining routes."""
+    return SystemExit(f"{detail}\n{site_obstacle(detail)}\n{REDDIT_NEXT}")
+
+
 def http_error_detail(exc: urllib.error.HTTPError, url: str) -> tuple[str, float | None]:
     """Classify an HTTP failure and return (status_detail, retry_delay_or_none)."""
     if looks_like_captcha(exc.read(40_000).decode("utf-8", "replace")):
@@ -104,6 +154,12 @@ def http_error_detail(exc: urllib.error.HTTPError, url: str) -> tuple[str, float
             exc.headers.get("X-RateLimit-Remaining") if exc.headers else "") == "0":
         reset = (exc.headers.get("X-RateLimit-Reset") if exc.headers else None) or "unknown"
         return f"{detail}; rate limit exhausted (X-RateLimit-Reset={reset})", None
+    if exc.code == 422 and url.startswith(ARCTIC):
+        # Arctic Shift throttles with 422 {"error": "Timeout. Maybe slow down a bit"} plus a reset time
+        # (35-53 s observed 2026-11-21). Wait here: some hosts block a caller's own sleep before a retry.
+        reset = (exc.headers.get("X-RateLimit-Reset") if exc.headers else None) or ""
+        detail += f"; archive throttle (X-RateLimit-Reset={reset or 'unknown'} s)"
+        return (detail, float(reset)) if reset.isdigit() and int(reset) <= 60 else (detail, None)
     retry_after = exc.headers.get("Retry-After", "") if exc.headers else ""
     if retry_after:
         detail += f"; Retry-After={retry_after}"
@@ -181,34 +237,48 @@ def fetch(url: str, agent: str, timeout: int | None = None,
     raise SystemExit(f"fetch failed after {attempt + 1} attempt(s): {url} ({last})")
 
 
+# (label, url, agent, content a working route returns): a login page or an empty feed is not OK.
 HEALTH_ENDPOINTS = (
     ("Reddit discovery RSS",
-     "https://www.reddit.com/search.rss?q=digdeep&sort=relevance&t=all", UA_FEED),
-    ("Reddit thread HTML", "https://old.reddit.com/", UA_HTML),
+     "https://www.reddit.com/search.rss?q=digdeep&sort=relevance&t=all", UA_FEED, r"<entry"),
+    ("Reddit thread HTML", "https://old.reddit.com/r/modnews/comments/1wubgvt/", UA_HTML, r"id-t3_"),
+    ("Reddit thread feed",
+     "https://www.reddit.com/r/modnews/comments/1wubgvt/.rss", UA_FEED, r"<entry"),
+    ("Reddit archive (Arctic Shift)", f"{ARCTIC}/posts/ids?ids=1wubgvt", UA_FEED, r'"id":\s*"1wubgvt"'),
+    ("Web archive (Wayback CDX)",
+     "https://web.archive.org/cdx/search/cdx?url=example.com&limit=1&output=json", UA_FEED, r'"\d{14}"'),
     ("Hacker News API",
-     "https://hn.algolia.com/api/v1/search?query=digdeep&tags=story&hitsPerPage=1", UA_FEED),
-    ("GitHub public API", "https://api.github.com/rate_limit", UA_FEED),
-    ("Hugging Face API", "https://huggingface.co/api/models?limit=1", UA_FEED),
-    ("Stack Exchange API", "https://api.stackexchange.com/2.3/info?site=stackoverflow", UA_FEED),
+     "https://hn.algolia.com/api/v1/search?query=digdeep&tags=story&hitsPerPage=1", UA_FEED, r'"hits"'),
+    ("GitHub public API", "https://api.github.com/rate_limit", UA_FEED, r'"resources"'),
+    ("Hugging Face API", "https://huggingface.co/api/models?limit=1", UA_FEED, r'"id"'),
+    ("Stack Exchange API",
+     "https://api.stackexchange.com/2.3/info?site=stackoverflow", UA_FEED, r'"items"'),
     ("Habr RSS",
-     "https://habr.com/ru/rss/search/?q=python&target_type=posts&order=rating", UA_HTML),
-    ("Telegram public preview", "https://t.me/s/telegram", UA_HTML),
+     "https://habr.com/ru/rss/search/?q=python&target_type=posts&order=rating", UA_HTML, r"<item"),
+    ("Habr article JSON", "https://habr.com/kek/v2/articles/780404/", UA_FEED, r'"titleHtml"'),
+    ("Telegram public preview", "https://t.me/s/telegram", UA_HTML, r"tgme_widget_message"),
 )
 
 
 def health(timeout: int) -> None:
-    """Check helper dependencies and public route reachability without scraping content."""
-    def probe(entry: tuple[str, str, str]) -> tuple[str, str]:
-        label, url, agent = entry
+    """Check helper dependencies and public routes: reachability plus the content each should return."""
+    def probe(entry: tuple[str, str, str, str]) -> tuple[str, str]:
+        label, url, agent, expected = entry
         try:
-            fetch(url, agent, timeout=timeout, retries=1)
+            body = fetch(url, agent, timeout=timeout, retries=1)
         except SystemExit as exc:
             detail = " ".join(str(exc).splitlines())
             return label, f"UNAVAILABLE: {detail}"
+        if not re.search(expected, body):
+            title = page_title(body, "")
+            seen = f"title: {title[:80]}" if title else f"{len(body)} chars"
+            return label, (f"UNAVAILABLE: reachable, but without the expected content ({seen}); "
+                           "likely a login/access page, an empty feed or a changed format")
         return label, "OK"
 
     print("# digdeep health\n")
-    print("# Reachability only: OK does not validate search, parsing or thread access.\n")
+    print("# Reachability plus a basic content check: OK does not validate search, parsing "
+          "or full thread access.\n")
     ytdlp_cmd = resolve_ytdlp()
     ytdlp_status = ("available" if ytdlp_cmd == [sys.executable, "-m", "yt_dlp"] else
                     f"available (via {' '.join(ytdlp_cmd)})" if ytdlp_cmd else
@@ -224,6 +294,8 @@ def health(timeout: int) -> None:
         print("\n# Note: timeout(s) detected; slow TLS or IPv6->IPv4 fallback can exceed "
               "short probe timeouts. Re-run with --timeout 20 before treating timed-out "
               "routes as blocked.")
+    if any(label.startswith("Reddit") and result != "OK" for label, result in results):
+        print("\n# Reddit: " + REDDIT_NEXT)
 
 
 class TextParser(HTMLParser):
@@ -293,6 +365,22 @@ def strip_tags(fragment: str, base_url: str = "") -> str:
     return parser.text()
 
 
+def page_title(page: str, default: str) -> str:
+    """The HTML page title as plain text, or the default."""
+    head = re.search(r"<title[^>]*>(.*?)</title>", page, re.S | re.I)
+    return " ".join(strip_tags(head.group(1)).split()) if head else default
+
+
+def fetch_json(url: str, agent: str) -> Any:
+    """GET JSON; an HTML or other non-JSON answer is reported as unread content."""
+    body = fetch(url, agent)
+    try:
+        return json.loads(body)
+    except ValueError as exc:
+        raise SystemExit(f"Expected JSON at {url}, got {page_title(body, repr(body[:80]))!r}. "
+                         "Possible access page, outage or changed format; content was not read.") from exc
+
+
 def fetch_feed(url: str, agent: str, root_tag: str) -> ET.Element:
     """Reject access pages and malformed feeds instead of reporting zero hits."""
     body = fetch(url, agent)
@@ -317,7 +405,10 @@ def reddit_search(query: str, sub: str | None, limit: int) -> None:
         url = f"https://www.reddit.com/search.rss?q={q}&sort=relevance&t=all"
     # The feed is Reddit-generated and served over TLS, and stdlib ElementTree
     # resolves no external entities. Revisit if ever fetched from a mirror.
-    root = fetch_feed(url, UA_FEED, "{http://www.w3.org/2005/Atom}feed")
+    try:
+        root = fetch_feed(url, UA_FEED, "{http://www.w3.org/2005/Atom}feed")
+    except SystemExit as exc:
+        raise reddit_failure(str(exc)) from exc
 
     def href(entry: ET.Element) -> str:
         link = entry.find("a:link", ATOM)
@@ -339,19 +430,10 @@ def reddit_thread_rss(base_path: str, limit: int, html_reason: str) -> None:
     try:
         root = fetch_feed(rss_url, UA_FEED, "{http://www.w3.org/2005/Atom}feed")
     except SystemExit as exc:
-        if "429" in str(exc):
-            raise SystemExit(
-                f"{html_reason}\nFallback .rss rate-limited ({exc}).\n"
-                "Respect server backoff; retry later or search lawful mirrors/archives."
-            ) from exc
-        raise SystemExit(
-            f"{html_reason}\nFallback .rss also failed ({exc}).\n"
-            "Try searching the exact thread title or ID for lawful mirrors/archives, "
-            "or warn the user and offer to search for current Reddit access methods."
-        ) from exc
+        raise reddit_failure(f"{html_reason}\nFallback .rss also failed ({exc}).") from exc
     entries = root.findall("a:entry", ATOM)
     if not entries:
-        raise SystemExit(f"{html_reason}\nFallback .rss returned zero entries: {rss_url}")
+        raise reddit_failure(f"{html_reason}\nFallback .rss returned zero entries: {rss_url}")
     post_entry = entries[0]
     expected = "t3_" + base_path.split("/comments/", 1)[1].split("/", 1)[0]
     if post_entry.findtext("a:id", "", ATOM) != expected:
@@ -378,41 +460,45 @@ def reddit_thread_rss(base_path: str, limit: int, html_reason: str) -> None:
             print(f"  {link.get('href')}\n")
 
 
-def reddit_thread(url: str, limit: int) -> None:  # pylint: disable=too-many-locals
-    """Read comments returned by old.reddit, falling back to thread .rss if blocked."""
+def reddit_base_path(url: str) -> str:
+    """Validate a Reddit permalink; return /r/<sub>/comments/<id>[/<slug>] without feed suffixes."""
     parts = urllib.parse.urlsplit(url)
-    if parts.hostname not in {"reddit.com", "www.reddit.com", "new.reddit.com",
-                              "old.reddit.com"} or "/comments/" not in parts.path:
+    if parts.hostname not in REDDIT_HOSTS or "/comments/" not in parts.path:
         raise SystemExit(f"not a reddit permalink: {url}")
     # Remove .rss/.json suffixes to avoid duplication when agent passes them
-    base_path = "/".join(re.sub(
+    return "/".join(re.sub(
         r"(?:/\.(?:rss|json)|\.(?:rss|json))$", "", parts.path.rstrip("/")).split("/")[:6])
+
+
+def reddit_thread(url: str, limit: int) -> None:
+    """Read comments returned by old.reddit, falling back to thread .rss if blocked."""
+    base_path = reddit_base_path(url)
     permalink = "https://old.reddit.com" + base_path
     try:
         page = fetch(f"{permalink}/?sort=top&limit=500", UA_HTML)
     except SystemExit as exc:
         if "HTTP 429" in str(exc):
-            raise SystemExit(
-                f"{exc}\nReddit rate limit: respect server backoff before another Reddit request; "
-                "other independent sources may continue."
-            ) from exc
+            raise reddit_failure(str(exc)) from exc
         reddit_thread_rss(base_path, limit, f"old.reddit fetch failed ({exc}).")
         return
+    if not print_old_reddit(page, permalink, limit):
+        reddit_thread_rss(base_path, limit, "old.reddit returned no recognizable thread content "
+                          f"(title: {page_title(page, permalink)}).")
 
-    head = re.search(r"<title>(.*?)</title>", page, re.S)
-    title = strip_tags(head.group(1)) if head else permalink
+
+def print_old_reddit(page: str, permalink: str, limit: int,  # pylint: disable=too-many-locals
+                     note: str = "") -> bool:
+    """Print a thread from old.reddit markup; False when the page holds no recognizable thread."""
     # Each comment is its own t1_ container; the submission sits in a t3_ one.
     # Scores are not on the container as attributes, only in the vote widget.
     chunks = re.split(r'<div class=" thing id-t1_', page)[1:]
     post = re.search(r'<div class=" thing id-t3_.*?<div class="md">(.*?)</div>', page, re.S)
     if not chunks and "id-t3_" not in page:
-        reddit_thread_rss(
-            base_path, limit,
-            f"old.reddit returned no recognizable thread content (title: {title})."
-        )
-        return
+        return False
 
-    print(f"# {title}\n# {permalink}\n# parsed comment containers: {len(chunks)}")
+    print(f"# {page_title(page, permalink)}\n# {permalink}\n# parsed comment containers: {len(chunks)}")
+    if note:
+        print(note)
     print(f"# Showing up to {limit}; this is not a guaranteed full thread.\n")
     print("## post\n")
     post_text = strip_tags(post.group(1), permalink) if post else "(none)"
@@ -442,6 +528,159 @@ def reddit_thread(url: str, limit: int) -> None:  # pylint: disable=too-many-loc
         if comment_id:
             print(f"  {comment_url}\n")
         shown += 1
+    return True
+
+
+def utc_day(stamp: Any) -> str:
+    """A Unix time as YYYY-MM-DD (UTC), or '?' when absent."""
+    return time.strftime("%Y-%m-%d", time.gmtime(stamp)) if isinstance(stamp, (int, float)) else "?"
+
+
+def reddit_post_id(ref: str) -> str:
+    """Accept a Reddit permalink, a t3_ fullname or a bare post ID."""
+    ref = ref.strip()
+    if "/" in ref:
+        match = re.search(r"/comments/([a-z0-9]+)", reddit_base_path(ref), re.I)
+    else:
+        match = re.fullmatch(r"(?:t3_)?([a-z0-9]{4,12})", ref, re.I)
+    if not match:
+        raise SystemExit(f"expected a Reddit permalink or post ID, got: {ref}")
+    return match.group(1).lower()
+
+
+def archive_failure(detail: str, other_routes: str) -> SystemExit:
+    """A failed archive route: obstacle class plus what is left to try."""
+    return SystemExit(f"{detail}\n{site_obstacle(detail)}\nOther routes: {other_routes}")
+
+
+def reddit_archive_search(query: str, sub: str | None, after: str | None,  # pylint: disable=too-many-arguments,too-many-positional-arguments
+                          before: str | None, limit: int) -> None:
+    """Keyword search of one subreddit in the third-party Arctic Shift archive, newest first."""
+    if not sub:
+        raise SystemExit("reddit-archive-search needs --sub NAME: the archive's keyword search "
+                         "works only within a subreddit.")
+    params = {"subreddit": sub, "query": query, "limit": str(limit), "sort": "desc"}
+    params.update({key: value for key, value in (("after", after), ("before", before)) if value})
+    try:
+        data = fetch_json(f"{ARCTIC}/posts/search?" + urllib.parse.urlencode(params), UA_FEED)
+    except SystemExit as exc:
+        raise archive_failure(str(exc), "a search engine index restricted to reddit.com; "
+                              f"wayback \"<permalink>\" for a known thread; then {ASK_USER}.") from exc
+    posts = data.get("data") or []
+    print(f"# reddit archive search: {query!r} sub={sub} after={after or '-'} before={before or '-'} "
+          f"-> {len(posts)} posts")
+    print("# ARCHIVE COPY: third-party Arctic Shift index, not Reddit itself; coverage can be "
+          "incomplete, scores and comment counts are as of capture.\n")
+    for post in posts:
+        print(f"{utc_day(post.get('created_utc'))}  [{post.get('score', '?')} pts, "
+              f"{post.get('num_comments', '?')}c]  {html.unescape(' '.join((post.get('title') or '').split()))}")
+        print(f"          https://www.reddit.com{post.get('permalink') or ''}")
+
+
+def reddit_archive_thread(ref: str, limit: int) -> None:  # pylint: disable=too-many-locals
+    """Read a post and its comment tree from the Arctic Shift archive, labeled as a dated copy."""
+    post_id = reddit_post_id(ref)
+    others = f"wayback \"<permalink>\"; a search engine index restricted to reddit.com; then {ASK_USER}."
+    try:
+        posts = fetch_json(f"{ARCTIC}/posts/ids?ids={post_id}", UA_FEED).get("data") or []
+        tree = fetch_json(f"{ARCTIC}/comments/tree?link_id=t3_{post_id}&limit=500",
+                          UA_FEED).get("data") or []
+    except SystemExit as exc:
+        raise archive_failure(str(exc), others) from exc
+    if not posts:
+        raise SystemExit(f"Post {post_id} is not in the archive (not captured or removed).\n"
+                         f"Other routes: {others}")
+    post, rows, collapsed = posts[0], [], 0
+
+    def walk(nodes: list, depth: int) -> None:
+        nonlocal collapsed
+        for node in sorted(nodes, key=lambda n: (n.get("kind") == "more",
+                                                  -((n.get("data") or {}).get("score") or 0))):
+            data = node.get("data") or {}
+            if node.get("kind") == "more":
+                collapsed += len(data.get("children") or [])
+                continue
+            if (data.get("body") or "").strip() not in ("", "[removed]", "[deleted]"):
+                rows.append((depth, data))
+            replies = data.get("replies")
+            if isinstance(replies, dict):
+                walk((replies.get("data") or {}).get("children") or [], depth + 1)
+
+    walk(tree, 0)
+    canonical = f"https://www.reddit.com{post.get('permalink') or f'/comments/{post_id}/'}"
+    captured = (post.get("_meta") or {}).get("retrieved_2nd_on") or post.get("retrieved_on")
+    print(f"# {html.unescape(' '.join((post.get('title') or '').split()))}\n# {canonical}")
+    print(f"# ARCHIVE COPY (third-party Arctic Shift, not Reddit itself): post captured "
+          f"{utc_day(captured)}; later edits, deletions and score changes are not reflected.")
+    print(f"# archived comments with text: {len(rows)}; collapsed, not fetched: {collapsed}; "
+          f"Reddit's count at capture: {post.get('num_comments', '?')}; shown: {min(limit, len(rows))}")
+    if collapsed or len(rows) > limit:
+        print("# PARTIAL: use --limit to expand; unshown or uncaptured replies remain unread.")
+    print("\n## post\n")
+    print(clip_text(html.unescape(post.get("selftext") or post.get("url") or "(empty)"),
+                    ref_url=canonical), "\n")
+    print("## comments (archive tree: replies indented, siblings by score)\n")
+    for depth, data in rows[:limit]:
+        link = f"https://www.reddit.com{data['permalink']}" if data.get("permalink") else canonical
+        print(f"{'  ' * depth}[{data.get('score', '?')}] {data.get('author') or '?'} "
+              f"({utc_day(data.get('created_utc'))}): "
+              f"{clip_text(html.unescape(data.get('body') or ''), ref_url=link)}")
+        print(f"{'  ' * depth}{link}\n")
+
+
+def wayback_captures(lookup: str, prefix: bool) -> list[list[str]]:
+    """Successful Web Archive captures [timestamp, original] for one URL or URL prefix."""
+    params = {"url": lookup, "output": "json", "fl": "timestamp,original",
+              "filter": "statuscode:200", "limit": "500" if prefix else "-1"}
+    if prefix:
+        params["matchType"] = "prefix"
+    rows = fetch_json("https://web.archive.org/cdx/search/cdx?" + urllib.parse.urlencode(params), UA_FEED)
+    return [row for row in rows[1:] if isinstance(row, list) and len(row) == 2]
+
+
+def wayback(url: str, limit: int) -> None:  # pylint: disable=too-many-locals
+    """Read the latest successful Web Archive capture of a page, labeled with its capture date."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        raise SystemExit(f"expected an http(s) URL, got: {url}")
+    is_reddit = parts.hostname in REDDIT_HOSTS and "/comments/" in parts.path
+    others = ("the third-party archive (reddit-archive-thread); " if is_reddit else "") + (
+        f"a search engine index or page reader; then {ASK_USER}.")
+    try:
+        if is_reddit:
+            post_id = reddit_post_id(url)
+            prefix = re.match(rf"/(?:r/[^/]+/)?comments/{post_id}", reddit_base_path(url), re.I)
+            if not prefix:
+                raise SystemExit(f"not a reddit thread permalink: {url}")
+            # Thread pages only: the prefix lookup also returns single-comment permalinks.
+            thread_page = re.compile(rf"https?://[^/]+/(?:r/[^/]+/)?comments/{post_id}(?:/[^/]*)?/?", re.I)
+            captures = []
+            # old.reddit captures come first: their markup is parsed into post and comments.
+            for host in ("old.reddit.com", "www.reddit.com"):
+                captures = [row for row in wayback_captures(host + prefix.group(0), True)
+                            if thread_page.fullmatch(row[1].split("?")[0])]
+                if captures:
+                    break
+        else:
+            captures = wayback_captures(url, False)
+    except SystemExit as exc:
+        raise archive_failure(str(exc), others) from exc
+    if not captures:
+        raise SystemExit(f"No successful Web Archive capture of {url}.\nOther routes: {others}")
+    stamp, original = max(captures)
+    when = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}"
+    view = f"https://web.archive.org/web/{stamp}/{original}"
+    try:
+        page = fetch(f"https://web.archive.org/web/{stamp}id_/{original}", UA_FEED)
+    except SystemExit as exc:
+        raise archive_failure(str(exc), others) from exc
+    note = (f"# ARCHIVE COPY (Web Archive capture {when}): {view}\n"
+            "# Later replies, edits and deletions are not reflected.")
+    if is_reddit and print_old_reddit(page, original.split("?")[0].rstrip("/"), limit, note):
+        return
+    print(f"# {page_title(page, original)}\n# {original}\n{note}\n"
+          "# Text view of the captured HTML: content loaded by scripts or collapsed is absent.\n")
+    print(clip_text(strip_tags(page, original), ref_url=view))
 
 
 def hn_search(query: str, limit: int) -> None:
@@ -801,6 +1040,62 @@ def habr_search(query: str, order: str, limit: int) -> None:
         print(f"          {' '.join(body.split())[:150]}")
 
 
+def habr_article_id(ref: str) -> str:
+    """Accept a Habr article/post/news URL or a numeric article ID."""
+    ref = ref.strip()
+    if re.fullmatch(r"\d{1,9}", ref):
+        return ref
+    parts = urllib.parse.urlsplit(ref)
+    match = re.search(r"/(?:articles|post|news)/(\d{1,9})(?:/|$)", parts.path) if parts.hostname in {
+        "habr.com", "www.habr.com"} else None
+    if not match:
+        raise SystemExit(f"expected a Habr article URL or numeric ID, got: {ref}")
+    return match.group(1)
+
+
+def habr_thread(ref: str, limit: int) -> None:  # pylint: disable=too-many-locals
+    """Read a Habr article and its comment tree through the site's own (undocumented) JSON."""
+    article_id = habr_article_id(ref)
+    base = f"https://habr.com/kek/v2/articles/{article_id}/"
+    article = fetch_json(base, UA_FEED)
+    data = fetch_json(base + "comments/", UA_FEED)
+    if not isinstance(article, dict) or not article.get("titleHtml") or not isinstance(data, dict):
+        raise SystemExit(f"Habr returned no readable article {article_id} at {base}; the JSON format may "
+                         "have changed. Read the article page itself, or another accessible copy.")
+    comments = data.get("comments") or {}
+    rows: list[dict] = []
+
+    def walk(ids: list) -> None:
+        for comment_id in ids:
+            node = comments.get(str(comment_id))
+            if node:
+                if strip_tags(node.get("message") or "").strip():
+                    rows.append(node)
+                walk(node.get("children") or [])
+
+    walk(data.get("threads") or [])
+    canonical = f"https://habr.com/ru/articles/{article_id}/"
+    reported = (article.get("statistics") or {}).get("commentsCount", "?")
+    print(f"# {html.unescape(strip_tags(article['titleHtml']))}\n# {canonical}")
+    print(f"# author={(article.get('author') or {}).get('alias') or '?'} "
+          f"published={(article.get('timePublished') or '?')[:10]}")
+    print(f"# comments: reported={reported}, readable={len(rows)}, shown={min(limit, len(rows))}")
+    print("# Read through Habr's own undocumented JSON (observed working 2026-11-21), "
+          "not a guaranteed API.")
+    if len(rows) > limit:
+        print("# PARTIAL: use --limit to expand; unshown comments remain unread.")
+    print("\n## article\n")
+    print(clip_text(strip_tags(article.get("textHtml") or "(empty)", canonical), ref_url=canonical), "\n")
+    print("## comments (thread order; replies indented)\n")
+    for node in rows[:limit]:
+        indent = "  " * int(node.get("level") or 0)
+        link = f"{canonical}comments/#comment_{node.get('id')}"
+        print(f"{indent}[{node.get('score', '?')}] {(node.get('author') or {}).get('alias') or '?'} "
+              f"({(node.get('timePublished') or '?')[:10]}): "
+              f"{clip_text(strip_tags(node.get('message') or '', canonical), ref_url=link)}")
+        print(f"{indent}{link}\n")
+
+
 def so_search(query: str, site: str, limit: int) -> None:
     """Stack Exchange search, relevance-ranked. `--site ru.stackoverflow` for RuNet."""
     data = se_get("search/advanced", site, order="desc", sort="relevance",
@@ -966,12 +1261,15 @@ def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("command", choices=["reddit-search", "reddit-thread", "hn-search", "hn-thread",
+    ap.add_argument("command", choices=["reddit-search", "reddit-thread", "reddit-archive-search",
+                                        "reddit-archive-thread", "wayback", "hn-search", "hn-thread",
                                         "gh-search", "gh-thread", "gh-repos", "hf-search",
-                                        "habr-search", "so-search", "so-thread", "tg-channel",
-                                        "yt-transcript", "health"])
+                                        "habr-search", "habr-thread", "so-search", "so-thread",
+                                        "tg-channel", "yt-transcript", "health"])
     ap.add_argument("target", nargs="?", help="query, URL, ID, channel, or omitted for health")
     ap.add_argument("--sub", default=None)
+    ap.add_argument("--after", default=None, help="reddit-archive-search: posted on/after YYYY-MM-DD")
+    ap.add_argument("--before", default=None, help="reddit-archive-search: posted before YYYY-MM-DD")
     ap.add_argument("--limit", type=int, default=25)
     ap.add_argument("--order", default="rating", choices=["rating", "relevance"])
     ap.add_argument("--site", default="ru.stackoverflow", help="Stack Exchange site")
@@ -989,6 +1287,8 @@ def main() -> None:
         ap.error("--timeout must be 5-60 seconds and --retries must be 1-3")
     if args.max_body_chars != 0 and not 500 <= args.max_body_chars <= 100_000:
         ap.error("--max-body-chars must be 0 (unlimited) or 500-100000")
+    if any(day and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) for day in (args.after, args.before)):
+        ap.error("--after and --before must be dates such as 2026-11-21")
     if not re.fullmatch(r"auto|[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]+)*", args.lang):
         ap.error("--lang must be auto or a language code such as ru, en, en-US")
     args.target = (args.target or "").strip()
@@ -1002,6 +1302,10 @@ def main() -> None:
     run = {
         "reddit-search": lambda: reddit_search(args.target, args.sub, args.limit),
         "reddit-thread": lambda: reddit_thread(args.target, args.limit),
+        "reddit-archive-search": lambda: reddit_archive_search(
+            args.target, args.sub, args.after, args.before, args.limit),
+        "reddit-archive-thread": lambda: reddit_archive_thread(args.target, args.limit),
+        "wayback": lambda: wayback(args.target, args.limit),
         "hn-search": lambda: hn_search(args.target, args.limit),
         "hn-thread": lambda: hn_thread(args.target, args.limit),
         "gh-search": lambda: gh_search(args.target, args.limit),
@@ -1009,6 +1313,7 @@ def main() -> None:
         "gh-repos": lambda: gh_repos(args.target, args.limit),
         "hf-search": lambda: hf_search(args.target, args.limit),
         "habr-search": lambda: habr_search(args.target, args.order, args.limit),
+        "habr-thread": lambda: habr_thread(args.target, args.limit),
         "so-search": lambda: so_search(args.target, args.site, args.limit),
         "so-thread": lambda: so_thread(args.target, args.site, args.limit),
         "tg-channel": lambda: tg_channel(args.target, args.q, args.limit),

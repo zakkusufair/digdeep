@@ -11,7 +11,7 @@ description: >-
   weekly news summaries, or trends alone.
 license: MIT
 metadata:
-  version: "2026.10.17-r5"
+  version: "2026.12.01-r6.6-codex"
 ---
 
 # digdeep
@@ -30,8 +30,9 @@ Read [references/sources.md](references/sources.md) when choosing unfamiliar
 source routes, using the helper or resolving access/content gaps. It maps evidence
 types, source routes, helper limits and dated access restrictions. Its sites and
 the helper's commands do not bound research. Use relevant primary and practitioner
-sources from the actual discipline; no fixed platform, language, candidate count
-or AI/media workflow is required.
+sources from the actual discipline. Beyond the community-family floor in "Reach
+before you stop", no fixed platform, language, candidate count or AI/media
+workflow is required.
 
 ## Before a new research task
 
@@ -50,6 +51,15 @@ research scope to compensate for the setting. Another host may expose different
 controls or no reliable current setting.
 
 ## Reach before you stop
+
+**Search every community family.** For a question about practical experience,
+methods or tools, run at least one search in each of these families: discussions
+(for example Reddit, HN, forums, public channels and chats, comments under
+articles), the issue trackers of the projects or tools involved, and talks or
+lectures. Judge a family by what its search returned, never by a prediction of its
+usefulness, and report what each family returned. Skip a family without a search
+only for a narrow check of a named source or defect, or when no project or tool
+with a tracker is involved, and say so.
 
 A source that looks unhelpful, blocked or incomplete is often one step from the
 deciding evidence. These are examples of steps worth taking, not a checklist; use
@@ -85,14 +95,52 @@ any route the host permits.
   every route after its remaining gap can no longer change the current decision.
 
 Persistence stays within the host's permissions: do not weaken security checks
-such as TLS verification, change identity, bypass logins or paywalls, or use one
-tool to evade an explicit user/host denial. Determine a denial's actual scope from
-the message and applicable rules. A tool's unsupported domain or parser failure
-does not itself prohibit the source; autonomously try a suitable permitted route.
-An ambiguous error, including HTTP 403 or an unexplained domain filter, calls for
-available diagnosis rather than an invented ban or assumed permission. Respect
-server backoff after a rate limit. Ask the user only when access actually needs
-their permission, login or other action; continue independent useful work.
+such as TLS verification, change identity, bypass logins or paywalls, solve a
+human check, work around a block, or use one tool to evade an explicit user/host
+denial.
+
+**When access is refused or a needed source is read only in part,** do not accept
+the refusal and stop. Establish what happened and which next step is available:
+
+1. **Fact and scope.** Record what the tool or site actually returned (status,
+   page type, message). Decide from the message and the applicable rules what the
+   restriction covers: one tool (an unsupported domain, a failed fetch or parser,
+   a browser that will not load the site), one way of reading the site (a login
+   page, a human check or a block for this route), or the action itself (a denied
+   permission, a blocked action, the user's words). If the scope stays unclear,
+   check the available signs and say what remains unknown. An ambiguous error,
+   including HTTP 403 or an unexplained domain filter, calls for diagnosis, not an
+   invented ban or assumed permission.
+2. **Next permitted route.** Unless the action itself was refused, find and try a
+   suitable permitted route yourself: another tool or representation, a search
+   index's copy, an archive or snapshot, the author's own copy. Choose it by what
+   is missing (the post text, nested replies, recent edits or other material) and
+   check that it actually returned that content. Respect host and source
+   restrictions across all tools within their established scope. Changes to those
+   restrictions require authorization from the authority that set them. A user
+   restriction (for example "no archives") applies across tools until the user
+   explicitly withdraws it. A general "continue" keeps it in force. After a rate
+   limit, wait out the server's backoff.
+3. **User action.** If the material, or its unread part, needs the user's login
+   or other action, ask at once, in a separate direct question rather than a
+   remark in coverage: the page and why it matters, what exactly to do (sign in
+   themselves to a browser or app that the host can read, or export or paste the
+   text), what material it gives, and that the reading is read-only at a human
+   pace. Only the user completes a human check. Keep working on independent parts
+   meanwhile and repeat a still-open question at the top of the answer. A login
+   is a reason to ask, not to stop.
+4. **Summary in the answer.** For every needed source left unavailable or read
+   only in part, give a short summary: the URL, the routes actually tried and
+   what each returned, the part still unread, and the action that could still
+   help, if known. End it with one explicit outcome: the question you asked, or
+   "deferred" with the reason it can no longer change the decision, judged only
+   from what was found and read. A route merely listed in coverage is neither. A
+   refused action or declined request is deferred, not closed; a source or family
+   never searched is "not searched", never deferred.
+
+Before closing a search branch as exhausted, make at least one pass with synonyms
+or the community's own words and follow at least one hop from the best find (its
+links or later work citing it).
 
 ## Research loop
 
@@ -251,8 +299,9 @@ invent a coverage expansion. Label an untried query as a plan, not a completed
 breadth check.
 
 Keep unresolved useful leads. Report coverage compactly where it affects confidence
-or the next step: actually searched routes, relevant content read, local negative
-results, partial/blocked material and requested sources not checked with reasons.
+or the next step: actually searched routes, what each community family returned,
+relevant content read, local negative results, partial/blocked material and
+requested sources not checked with reasons.
 Distinguish discovery from reading; an alternate
 copy does not make the original read. Say "not found in the sources read" rather
 than turning absence into impossibility. For interrupted work retain visited
@@ -272,44 +321,44 @@ The optional helper is `scripts/sources.py` beside this file: Python 3.12+, stan
 library except optional yt-dlp for captions. Quote its absolute path, resolved
 relative to this SKILL.md or the actual installation. In Claude Code this
 directory is `${CLAUDE_SKILL_DIR}`; other hosts may not provide that substitution.
-Run thread commands (`gh-thread`, `so-thread`, `reddit-thread`, `hn-thread`) in
+Run thread commands (`gh-thread`, `so-thread`, `reddit-thread`, `hn-thread`,
+`habr-thread`, `reddit-archive-thread`, `wayback`) in
 separate shell calls so host stdout truncation does not clip the opening post or
 early replies; if a comment shows `[truncated ... chars of comment body]` and the
 omitted span matters, rerun with `--max-body-chars 0` or inspect the linked comment.
 Run `python "/absolute/path/to/digdeep/scripts/sources.py" health --timeout 12 --retries 1`
 only after several unexplained route failures, not routinely before helper calls.
-It tests reachability, not successful search, parsing or full thread access; check
-the actual content command needed. It reports per-route failures even when the
+It tests reachability and the expected kind of content (a login page or an empty
+feed counts as unavailable), not successful search, parsing or full thread access;
+check the actual content command needed. It reports per-route failures even when the
 health process exits zero. Helper retries count total attempts.
 
-For a relevant failed route:
+For a relevant failed route, follow "When access is refused or a needed source is
+read only in part" above. Details:
 
-1. Identify the observation: permission, timeout/DNS, 401/403, quota/429, CAPTCHA,
-   login, removal, valid empty results or unrecognized content. Consult the dated
-   access notes in the reference. Retry transient errors with server
-   backoff; repeated blocked requests or identity changes are not recovery.
-2. Use the host's supported scoped permission mechanism when required, respecting
-   a denial. Try an applicable independently permitted representation: direct or
-   rendered page, public API/feed, authorized app, author's repository/paper/channel,
-   slides/transcript, lawful mirror or public/archived copy. Search exact
-   title/author/ID for a stale link. Choose the route for the missing content and
-   actually attempt it when available; a fallback list alone is not recovery.
-   Another tool must not evade a user/host permission denial or site login/paywall.
-3. Verify page identity and needed content. HTTP success or an empty parser is
-   not a reading. Shorten an empty query, follow synonyms or change index before
-   concluding absence. Record partial branches and the provenance/date of copies.
-4. For required human login/consent/CAPTCHA, open the exact page when possible
-   and ask the user to complete that step, or request accessible text/export.
-   Do not request passwords, tokens or cookie exports, or solve CAPTCHA. Use an
-   already authorized signed-in session within scope; verify content after human
-   assistance. Continue independent research while waiting.
-5. Pause the branch when applicable permitted routes are exhausted, the host/owner
-   denies the required access, user action is pending or a limit set by the user or
-   host is reached. Report URL, attempted routes, observed blocker, unread material and the
-   action that could unlock it; if a key source stays unreachable, warn the user and
-   offer to search for current access methods or workarounds. One representation's
-   HTTP/parser/helper failure does not close the source or method. Keep an unresolved
-   useful lead and continue independent routes; do not retry the same failure without a reason.
+- Observations to tell apart: permission, timeout/DNS, 401/403, quota/429,
+  CAPTCHA, login, removal, valid empty results or unrecognized content. Consult
+  the dated access notes in the reference. Retry transient errors with server
+  backoff; repeated blocked requests or identity changes are not recovery.
+- Use the host's supported scoped permission mechanism when required, respecting
+  a denial. Representations to consider: direct or rendered page, public API or
+  feed, authorized app, the author's repository, paper or channel, slides or
+  transcript, lawful mirror, public or archived copy. Search the exact title,
+  author or ID for a stale link. A fallback list alone is not recovery.
+- Verify page identity and needed content: HTTP success or an empty parser is not
+  a reading. Shorten an empty query, follow synonyms or change index before
+  concluding absence. Record partial branches and the provenance and date of
+  copies.
+- For a human login, consent or CAPTCHA step, open the exact page when possible
+  and ask the user to complete it, or request accessible text or an export. Do
+  not request passwords, tokens or cookie exports. Use an already authorized
+  signed-in session within scope and verify content after human assistance.
+- Pause a branch when applicable permitted routes are exhausted, the host or owner
+  denies the required access, user action is pending or a limit set by the user
+  or host is reached; keep the unresolved lead and continue independent routes.
+  If a key source stays unreachable, warn the user and offer to search for current
+  access methods. One representation's HTTP, parser or helper failure does not
+  close the source or method; do not retry the same failure without a reason.
 
 For YouTube, try the helper, browser transcript, author captions/text or another
 lawfully accessible caption source. Identify video, representation, language,
