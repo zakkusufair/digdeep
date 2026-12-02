@@ -250,6 +250,38 @@ when using a route in another project, especially after the dates below.
     comments within about 40–80 minutes, so even a fresh thread is usually
     archived. When the user excludes copies, only the user's own access reads the
     live thread: ask for it as SKILL.md describes.
+- **Checked 2026-12-01 and 2026-12-02, without a login** (observations of two
+  days, not guarantees):
+  - Arctic Shift's search and its lookup by ID are separate routes with separate
+    rate-limit windows: one can be refused while the other works. A refused
+    search closes only discovery; `reddit-archive-thread` still reads a known
+    thread. Find the permalink by a web search restricted to reddit.com, by the
+    exact title or a quoted phrase, or through links from HN, forums and blogs.
+  - Every Arctic Shift answer, 200 included, carries `X-RateLimit-Reset`
+    (seconds to the next reset; 4–57 s seen), so the header alone names no
+    cause. A subreddit search returned 200 and, 10 s later with an `after` date,
+    422 "Timeout. Maybe slow down a bit" with a 4 s reset; on 2026-11-21 such
+    422s passed after the reset. Waiting does not always clear it: on 2026-12-02
+    a broad r/ObsidianMD search got this 422 three times in three minutes, while
+    the same search with `--after` passed after one wait. Narrow the dates
+    first. The helper waits each reset itself (a host may block the caller's own
+    sleep), up to 60 s in total per call, within `--retries`; its error gives the
+    status, the start of the server's text and the reset, and names no cause the
+    server did not state. The API's own notes document 429 for rate limits and
+    "Query timed out" for slow parameter combinations: narrow with
+    `--after`/`--before` or a lower `--limit`; a second try may work.
+  - `health` checks the archive in two lines: "Arctic Shift: post lookup by ID"
+    (the route of `reddit-archive-thread`) and "Arctic Shift: search" (one narrow
+    keyword search in a small subreddit, one attempt). OK on search does not mean
+    a broad query will pass; a 422 there can be a busy moment (on 2026-12-02 it
+    passed, then failed seven minutes later while lookup stayed OK) and leaves
+    lookup by ID open.
+  - Reported from a Devin run on 2026-12-01, not verified here: its web fetch got
+    403 from reddit.com and old.reddit, the helper's old.reddit page was a login
+    page, RSS 404 or 429, and PullPush answered. PullPush stays excluded: on
+    2026-11-21 it answered 429 "This website does not provide free scraping
+    resources for agents". An answer shows that a route is reachable, not that
+    its use is permitted.
 - Reddit announced RSS retirement on **2026-11-13**. For feeds outside communities
   the user moderates, the announcement offers no replacement. The helper's
   `reddit-search` relies on RSS, so treat it as a temporary discovery route and

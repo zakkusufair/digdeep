@@ -11,7 +11,7 @@ description: >-
   weekly news summaries, or trends alone.
 license: MIT
 metadata:
-  version: "2026.12.01-r6.6-codex"
+  version: "2026.12.02-r6.8"
 ---
 
 # digdeep

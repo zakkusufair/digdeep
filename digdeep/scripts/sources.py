@@ -116,7 +116,8 @@ def wall_error(url: str) -> SystemExit:
 
 OBSTACLES = (
     ("http 429", "rate limit (HTTP 429): respect the server's backoff before another request to this site"),
-    ("x-ratelimit-reset", "rate limit: wait for the reset time before another request to this site"),
+    # The reset header alone is no signal: Arctic Shift sends it with every answer, 200 included (2026-12-02).
+    ("rate limit exhausted", "rate limit: wait for the reset time before another request to this site"),
     ("captcha", "human check (CAPTCHA/anti-bot page): only the user can complete it"),
     ("http 401", "login required (HTTP 401)"),
     ("http 403", "refused for this route (HTTP 403: block or login wall)"),
@@ -131,7 +132,8 @@ NETWORK = ("urlerror", "timeout", "timed out", "oserror", "winerror", "connectio
 
 def site_obstacle(detail: str) -> str:
     """Name the observed obstacle classes in a failure message, so the next route can be chosen."""
-    low = detail.lower()
+    # A quoted server response is reported, not classified: its "Timeout" is not a network timeout of ours.
+    low = re.sub(r'response: "(?:[^"\\]|\\.)*"', "", detail).lower()
     found = [label for mark, label in OBSTACLES if mark in low]
     if any(mark in low for mark in NETWORK):
         found.append("network failure or timeout: may be transient; retry later or with --timeout/--retries")
@@ -145,7 +147,8 @@ def reddit_failure(detail: str) -> SystemExit:
 
 def http_error_detail(exc: urllib.error.HTTPError, url: str) -> tuple[str, float | None]:
     """Classify an HTTP failure and return (status_detail, retry_delay_or_none)."""
-    if looks_like_captcha(exc.read(40_000).decode("utf-8", "replace")):
+    body = exc.read(40_000).decode("utf-8", "replace")
+    if looks_like_captcha(body):
         exc.close()
         raise wall_error(url) from exc
     exc.close()
@@ -155,10 +158,15 @@ def http_error_detail(exc: urllib.error.HTTPError, url: str) -> tuple[str, float
         reset = (exc.headers.get("X-RateLimit-Reset") if exc.headers else None) or "unknown"
         return f"{detail}; rate limit exhausted (X-RateLimit-Reset={reset})", None
     if exc.code == 422 and url.startswith(ARCTIC):
-        # Arctic Shift throttles with 422 {"error": "Timeout. Maybe slow down a bit"} plus a reset time
-        # (35-53 s observed 2026-11-21). Wait here: some hosts block a caller's own sleep before a retry.
+        # Arctic Shift sends X-RateLimit-Reset (seconds) with every answer, 200 included (2026-12-02), so report
+        # the server's own text and name no cause it did not state. Its 422 "Timeout. Maybe slow down a bit"
+        # passed after the reset (2026-11-21: resets 44-53 s), so wait it out here, up to 60 s: some hosts block
+        # a caller's own sleep before a retry.
+        detail += f"; response: {json.dumps(' '.join(body[:400].split())[:200])}"
         reset = (exc.headers.get("X-RateLimit-Reset") if exc.headers else None) or ""
-        detail += f"; archive throttle (X-RateLimit-Reset={reset or 'unknown'} s)"
+        if not reset:
+            return f"{detail}; no reset header", None
+        detail += f"; X-RateLimit-Reset={reset} s"
         return (detail, float(reset)) if reset.isdigit() and int(reset) <= 60 else (detail, None)
     retry_after = exc.headers.get("Retry-After", "") if exc.headers else ""
     if retry_after:
@@ -205,7 +213,7 @@ def fetch(url: str, agent: str, timeout: int | None = None,
         raise SystemExit(f"refusing non-https url: {url}")
     actual_timeout = DEFAULT_TIMEOUT if timeout is None else timeout
     attempts = DEFAULT_RETRIES if retries is None else retries
-    delay, last = 4.0, ""
+    delay, last, waited = 4.0, "", 0.0
     headers = {"User-Agent": agent, "Accept-Encoding": "gzip"}
     gh_token = ((os.environ.get("GITHUB_TOKEN") or "").strip()
                 or (os.environ.get("GH_TOKEN") or "").strip())
@@ -227,7 +235,14 @@ def fetch(url: str, agent: str, timeout: int | None = None,
             last, retry_delay = http_error_detail(exc, url)
             if retry_delay is None or attempt == attempts - 1:
                 break
-            delay = max(delay, retry_delay)
+            if retry_delay:
+                # A wait the server named is taken as given, not grown by the backoff (2026-12-02: 57 s, then
+                # 114 s), and such waits stay within 60 s per call, inside common two-minute tool timeouts.
+                if waited + retry_delay > 60:
+                    break
+                waited += retry_delay
+                time.sleep(retry_delay)
+                continue
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             last = f"{type(exc).__name__}: {exc}"
             if attempt == attempts - 1:
@@ -244,7 +259,10 @@ HEALTH_ENDPOINTS = (
     ("Reddit thread HTML", "https://old.reddit.com/r/modnews/comments/1wubgvt/", UA_HTML, r"id-t3_"),
     ("Reddit thread feed",
      "https://www.reddit.com/r/modnews/comments/1wubgvt/.rss", UA_FEED, r"<entry"),
-    ("Reddit archive (Arctic Shift)", f"{ARCTIC}/posts/ids?ids=1wubgvt", UA_FEED, r'"id":\s*"1wubgvt"'),
+    # Reading a known thread and searching are separate archive routes: one can fail while the other works.
+    ("Arctic Shift: post lookup by ID", f"{ARCTIC}/posts/ids?ids=1wubgvt", UA_FEED, r'"id":\s*"1wubgvt"'),
+    ("Arctic Shift: search", f"{ARCTIC}/posts/search?subreddit=modnews&query=infrastructure"
+     "&after=2026-09-29&before=2026-10-01&limit=1", UA_FEED, r'"id":\s*"1wubgvt"'),
     ("Web archive (Wayback CDX)",
      "https://web.archive.org/cdx/search/cdx?url=example.com&limit=1&output=json", UA_FEED, r'"\d{14}"'),
     ("Hacker News API",
@@ -294,7 +312,7 @@ def health(timeout: int) -> None:
         print("\n# Note: timeout(s) detected; slow TLS or IPv6->IPv4 fallback can exceed "
               "short probe timeouts. Re-run with --timeout 20 before treating timed-out "
               "routes as blocked.")
-    if any(label.startswith("Reddit") and result != "OK" for label, result in results):
+    if any(label.startswith(("Reddit", "Arctic Shift")) and result != "OK" for label, result in results):
         print("\n# Reddit: " + REDDIT_NEXT)
 
 
@@ -564,8 +582,12 @@ def reddit_archive_search(query: str, sub: str | None, after: str | None,  # pyl
     try:
         data = fetch_json(f"{ARCTIC}/posts/search?" + urllib.parse.urlencode(params), UA_FEED)
     except SystemExit as exc:
-        raise archive_failure(str(exc), "a search engine index restricted to reddit.com; "
-                              f"wayback \"<permalink>\" for a known thread; then {ASK_USER}.") from exc
+        raise archive_failure(str(exc), "a narrower date window (--after/--before) may still pass. A refused "
+                              "search closes only the archive's search; reddit-archive-thread <permalink or "
+                              "post-id> still reads a known thread. Find the permalink without it: a web search "
+                              "restricted to reddit.com; a search for the exact title or a quoted phrase; links "
+                              "to the thread from HN, forums or blogs. Then read it by ID with "
+                              f"reddit-archive-thread, or wayback \"<permalink>\"; then {ASK_USER}.") from exc
     posts = data.get("data") or []
     print(f"# reddit archive search: {query!r} sub={sub} after={after or '-'} before={before or '-'} "
           f"-> {len(posts)} posts")

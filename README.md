@@ -1,4 +1,4 @@
-# DigDeep — 2026.12.01-r6.6
+# DigDeep — 2026.12.02-r6.8
 
 English | [Русский](README.ru.md)
 
@@ -8,7 +8,7 @@ DigDeep is a skill for AI assistants that helps find how others solved a compara
 
 It is a set of instructions plus an optional helper script. The assistant searches with the tools of its own host: web search, browser, connected apps and accessible public sources.
 
-Version r6.6 was tested in Claude Code (Opus 5.5) and Codex (gpt-6.2-sol); the earlier r5 was also tested in Gemini (Argon 4.6) and Devin (SWE). These were tests on specific tasks, not a guarantee of behavior in every host.
+Apart from its version line, `SKILL.md` is unchanged since r6.6, which was tested on research tasks in Claude Code (Opus 5.5) and Codex (gpt-6.2-sol); the r6.7–r6.8 changes to the helper script and a reference note were checked there with offline tests and live requests. The earlier r5 was also tested in Gemini (Argon 4.6) and Devin (SWE). These were tests on specific tasks, not a guarantee of behavior in every host.
 
 ## How it works
 
@@ -38,10 +38,10 @@ Before a new research task the skill notes that it will use the reasoning effort
 
 You need a host that supports skills and has tools for reading sources. No particular search service is required.
 
-1. Download `digdeep-2026.12.01-r6.6.zip` from this repository's **Releases** page and unpack it, or take the `digdeep` folder from the repository itself.
+1. Download `digdeep-2026.12.02-r6.8.zip` from this repository's **Releases** page and unpack it, or take the `digdeep` folder from the repository itself.
 2. When updating, keep the previous `digdeep` folder so you can roll back.
 3. Copy the **whole `digdeep` folder** to the chosen location; there must be no extra `digdeep/digdeep` level. To upload through the Claude interface, use the ZIP as is (see below). The README, TODO and `tests` folder are not part of the installed skill.
-4. Open a new session and check that the assistant sees the skill and reads version `2026.12.01-r6.6-codex` from `SKILL.md` (the suffix marks the exact build verified in Codex and Claude Code).
+4. Open a new session and check that the assistant sees the skill and reads version `2026.12.02-r6.8` from `SKILL.md`.
 
 ### Codex, Antigravity App/IDE and Claude Code
 
@@ -57,7 +57,7 @@ For the Antigravity CLI the user-level path is `~/.gemini/antigravity-cli/skills
 
 ### Claude on the web or Desktop
 
-Under **Customize → Skills** choose **+ → Create skill → Upload a skill**, upload `digdeep-2026.12.01-r6.6.zip` as is and enable the skill. Skills require **Code execution and file creation** to be enabled; managed accounts follow their organization's settings.
+Under **Customize → Skills** choose **+ → Create skill → Upload a skill**, upload `digdeep-2026.12.02-r6.8.zip` as is and enable the skill. Skills require **Code execution and file creation** to be enabled; managed accounts follow their organization's settings.
 
 The archive already contains a single `digdeep` folder with `SKILL.md` inside, so there is no need to repack it. Attaching the archive to a chat message does not install the skill. See [Use skills in Claude](https://support.claude.com/en/articles/12512180-use-skills-in-claude) and [How to create custom skills](https://support.claude.com/en/articles/12512198-how-to-create-custom-skills).
 
@@ -101,7 +101,7 @@ To check the installation without starting research:
 
 - Results depend on the model, the available tools and access rights. The skill does not guarantee finding an answer, complete coverage or freedom from errors.
 - Public APIs, feeds and pages change, rate-limit requests and may return only part of a discussion. Reddit and YouTube caption availability is checked for each item.
-- Since November 2026 Reddit serves no RSS feeds and blocks anonymous reading of threads, so the script's `reddit-search` and `reddit-thread` usually fail and point to other routes. Without your sign-in the assistant uses search-engine copies and archives: `reddit-archive-search`, `reddit-archive-thread` (Arctic Shift) and `wayback`. These are dated, possibly incomplete copies, labelled as such. For a fresh thread or missing replies it asks you to open the thread in your own signed-in browser.
+- Since November 2026 Reddit serves no RSS feeds and blocks anonymous reading of threads, so the script's `reddit-search` and `reddit-thread` usually fail and point to other routes. Without your sign-in the assistant uses search-engine copies and archives: `reddit-archive-search`, `reddit-archive-thread` (Arctic Shift) and `wayback`. These are dated, possibly incomplete copies, labelled as such. The archive's search sometimes refuses a query (HTTP 422) while reading a known thread by ID still works; the script then quotes the server's answer and suggests a narrower date range or other ways to find the thread. For a fresh thread or missing replies it asks you to open the thread in your own signed-in browser.
 - In a restricted environment the networked script may need the host's normal access permission. One failed route does not prove a source is unreachable by every route.
 - Logins, paywalls, CAPTCHAs and host restrictions are never bypassed. When needed, the assistant asks you to perform a permitted step; it never needs your passwords or exported cookies.
 - Someone else's experience or a claimed capability is not a test on your data. Before significant spending or a workflow change, run a suitable practical test.

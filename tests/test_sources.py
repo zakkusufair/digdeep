@@ -3,7 +3,9 @@
 Covers comment-body clipping, GitHub comment selection, HTTP error classification,
 the HTTPS/same-origin redirect guard, --max-body-chars validation and, from r6, obstacle classes with
 next routes on Reddit failures, health content checks, the Reddit archive, Wayback and habr-thread
-readers (on canned responses) and --after/--before validation.
+readers (on canned responses) and --after/--before validation; from r6.7, the archive 422 wait and report,
+separate archive health lines and the routes printed when the archive search is refused; from r6.8, a reset
+header alone gives no rate-limit label, while HTTP 429 and an exhausted quota do.
 """
 import contextlib
 import email.message
@@ -60,11 +62,11 @@ check("gh: output is chronological", sel == [1, 2, 3, 4, 5, 6, 7], str(sel))
 
 
 # http_error_detail: (detail, retry delay or None)
-def herr(code, **hdr):
+def herr(code, body=b"err", **hdr):
     m = email.message.Message()
     for k, v in hdr.items():
         m[k.replace("_", "-")] = v
-    return urllib.error.HTTPError("https://api.github.com/x", code, "m", m, io.BytesIO(b"err"))
+    return urllib.error.HTTPError("https://api.github.com/x", code, "m", m, io.BytesIO(body))
 
 
 u = "https://api.github.com/x"
@@ -186,13 +188,13 @@ out, _ = run(src.health, 12, pages={
 check("health: login page is UNAVAILABLE",
       "Reddit thread HTML: UNAVAILABLE: reachable, but without the expected content (title: Welcome to Reddit)" in out)
 check("health: empty feed is UNAVAILABLE", "Reddit discovery RSS: UNAVAILABLE: reachable" in out)
-check("health: expected content is OK", "Reddit archive (Arctic Shift): OK" in out and "Hacker News API: OK" in out)
+check("health: expected content is OK", "Arctic Shift: post lookup by ID: OK" in out and "Hacker News API: OK" in out)
 check("health: failed Reddit routes print the next routes", "# Reddit: This closes only this route" in out)
 
 # Arctic Shift answers a throttle with 422 and a reset time; GitHub's 422 is not a throttle
 a = src.ARCTIC + "/posts/search?q=x"
 r = src.http_error_detail(herr(422, X_RateLimit_Reset="12"), a)
-check("http: archive 422 throttle waits the reset", r[1] == 12.0 and "archive throttle" in r[0], str(r))
+check("http: archive 422 throttle waits the reset", r[1] == 12.0 and "X-RateLimit-Reset=12 s" in r[0], str(r))
 check("http: archive 422 reset up to 60 s is waited", src.http_error_detail(herr(422, X_RateLimit_Reset="53"), a)[1] == 53.0)
 check("http: archive 422 with a reset over 60 s stops", src.http_error_detail(herr(422, X_RateLimit_Reset="75"), a)[1] is None)
 check("hints: asking the user is an action with a deferred outcome",
@@ -242,9 +244,102 @@ SEARCH = {"data": [{"title": "Voice &amp; style", "created_utc": 1730764800, "sc
 out, _ = run(src.reddit_archive_search, "voice", "L", "2024-01-01", None, 5, pages={"posts/search": json.dumps(SEARCH)})
 check("archive-search: labeled copy with permalinks", "ARCHIVE COPY" in out and "Voice & style" in out
       and "https://www.reddit.com/r/L/comments/1gj14oa/s/" in out, out[-200:])
+# r6.8: the r6.7 failure as Codex saw it live (2026-12-02); r6.7 called it a rate limit by the reset header alone
 _, err = run(src.reddit_archive_search, "q", "L", None, None, 5, pages={"posts/search": SystemExit(
-    "fetch failed after 1 attempt(s): x (HTTP 422; archive throttle (X-RateLimit-Reset=53 s))")})
-check("archive-search: throttle is a rate limit with other routes", "rate limit" in err and "Other routes" in err)
+    'fetch failed after 2 attempt(s): x (HTTP 422; response: "{\\"data\\":null,\\"error\\":\\"Timeout. Maybe slow'
+    ' down a bit\\"}"; X-RateLimit-Reset=60 s)')})
+check("archive-search: 422 with a reset names no cause, keeps other routes", "rate limit" not in err
+      and "X-RateLimit-Reset=60 s" in err and "Other routes" in err, err[:300])
+
+# r6.7: Arctic Shift sends X-RateLimit-Reset with every answer, so a 422 is reported by what the server said
+ARCTIC_422 = b'{"data":null,"error":"Timeout. Maybe slow down a bit"}'
+r = src.http_error_detail(herr(422, body=ARCTIC_422, X_RateLimit_Reset="4"), a)
+check("http: archive 422 gives status, server text and reset", r[1] == 4.0 and "throttle" not in r[0] and all(
+    s in r[0] for s in ("HTTP 422", "Maybe slow down a bit", "X-RateLimit-Reset=4 s")), str(r))
+
+
+class Resp:
+    """A successful urlopen() answer."""
+    def __init__(self, body):
+        self.body, self.headers = body, email.message.Message()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return self.body
+
+
+def fetch_with(answers, retries=3):
+    """Run the real fetch() on queued answers (HTTPError or body bytes); return (body or failure, sleeps)."""
+    sleeps, queue = [], list(answers)
+
+    class Opener:
+        def open(self, req, timeout=None):
+            item = queue.pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            return Resp(item)
+
+    real = src.urllib.request.build_opener, src.time.sleep
+    src.urllib.request.build_opener, src.time.sleep = (lambda *handlers: Opener()), sleeps.append
+    try:
+        return src.fetch(a, src.UA_FEED, retries=retries), sleeps
+    except SystemExit as e:
+        return str(e), sleeps
+    finally:
+        src.urllib.request.build_opener, src.time.sleep = real
+
+
+got, sleeps = fetch_with([herr(422, body=ARCTIC_422, X_RateLimit_Reset="12"), b'{"data": []}'])
+check("fetch: archive 422 with a reset waits it, then retries", got == '{"data": []}' and sleeps == [12.0],
+      f"{got[-120:]} {sleeps}")
+got, sleeps = fetch_with([herr(422, body=ARCTIC_422, X_RateLimit_Reset="25"),
+                          herr(422, body=ARCTIC_422, X_RateLimit_Reset="25"), b'{"data": []}'])
+check("fetch: a second named wait is not grown by the backoff", got == '{"data": []}' and sleeps == [25.0, 25.0],
+      f"{got[-120:]} {sleeps}")
+got, sleeps = fetch_with([herr(422, body=ARCTIC_422, X_RateLimit_Reset="40"),
+                          herr(422, body=ARCTIC_422, X_RateLimit_Reset="40"), b'{"data": []}'])
+check("fetch: named waits stay within 60 s per call", "after 2 attempt(s)" in got and sleeps == [40.0],
+      f"{got[-120:]} {sleeps}")
+got, sleeps = fetch_with([herr(422, body=ARCTIC_422, X_RateLimit_Reset="12")], retries=1)
+check("fetch: the wait stays within --retries", "after 1 attempt(s)" in got and sleeps == [], f"{got[-120:]} {sleeps}")
+got, sleeps = fetch_with([herr(422, body=ARCTIC_422) for _ in range(3)])
+check("fetch: archive 422 without a reset is not retried", "after 1 attempt(s)" in got and sleeps == [], str(sleeps))
+check("fetch: that failure gives status and the server's text", all(s in got for s in (
+    "HTTP 422", "Timeout. Maybe slow down a bit", "no reset header")), got[-160:])
+seen = src.site_obstacle(got)
+check("obstacle: no reset header, no invented cause",
+      "unrecognized" in seen and "rate limit" not in seen and "network" not in seen, seen)
+
+# r6.8: a reset header alone names no cause; HTTP 429 and an exhausted quota (X-RateLimit-Remaining: 0) do
+got, sleeps = fetch_with([herr(422, body=ARCTIC_422, X_RateLimit_Reset="60") for _ in range(2)])
+seen = src.site_obstacle(got)
+check("obstacle: archive 422 with a reset is no rate limit", "X-RateLimit-Reset=60 s" in got and sleeps == [60.0]
+      and "rate limit" not in seen and "unrecognized" in seen, f"{got[-120:]} {sleeps} {seen}")
+got, sleeps = fetch_with([herr(429, X_RateLimit_Reset="60") for _ in range(3)])
+check("obstacle: archive 429 is a rate limit", "HTTP 429" in got and "rate limit" in src.site_obstacle(got),
+      f"{got[-120:]} {sleeps}")
+check("obstacle: exhausted quota is a rate limit", "rate limit" in src.site_obstacle(src.http_error_detail(
+    herr(403, X_RateLimit_Remaining="0", X_RateLimit_Reset="123"), u)[0]))
+
+# health: the archive's lookup by ID and its search are separate lines; a failed one alone prints the next routes
+out, _ = run(src.health, 12, pages={
+    "search.rss": "<feed><entry/></feed>", "old.reddit.com": "id-t3_", "1wubgvt/.rss": "<feed><entry/></feed>",
+    "posts/ids": '{"data": [{"id": "1wubgvt"}]}', "posts/search": http_exit(422)})
+check("health: archive lookup and search reported separately",
+      "Arctic Shift: post lookup by ID: OK" in out and "Arctic Shift: search: UNAVAILABLE" in out, out[-400:])
+check("health: a failed archive line alone prints the Reddit next routes",
+      "Reddit thread HTML: OK" in out and "# Reddit: This closes only this route" in out)
+
+# A refused archive search keeps the thread reader and names other ways to the permalink
+_, err = run(src.reddit_archive_search, "q", "L", None, None, 5, pages={"posts/search": http_exit(422)})
+check("archive-search: refusal keeps the thread reader and lists permalink routes", all(s in err for s in (
+    "narrower date window", "closes only the archive's search", "reddit-archive-thread <permalink or post-id> still",
+    "restricted to reddit.com", "exact title", "HN, forums or blogs")), err[-300:])
 
 # wayback: latest thread-level capture (not a single-comment page); old.reddit markup parsed into comments
 CDX = json.dumps([["timestamp", "original"],
